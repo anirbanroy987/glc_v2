@@ -31,11 +31,18 @@ class Provider(TTSProvider):
     def _macos_say(text: str) -> SynthesizeResult:
         with tempfile.NamedTemporaryFile(suffix=".aiff", delete=False) as f:
             out = Path(f.name)
+        # L7 (invariant 8): pass the text via `-f <tempfile>`, never as a trailing
+        # positional. Text beginning with '-' would otherwise be parsed as a `say`
+        # option (argument injection, e.g. speaking an arbitrary file).
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as tf:
+            tf.write(text)
+            txt = Path(tf.name)
         try:
-            subprocess.run(["say", "-o", str(out), text], check=True)
+            subprocess.run(["say", "-o", str(out), "-f", str(txt)], check=True)
             data = out.read_bytes()
         finally:
             out.unlink(missing_ok=True)
+            txt.unlink(missing_ok=True)
         return SynthesizeResult(
             audio_b64=base64.b64encode(data).decode("ascii"),
             mime="audio/aiff",

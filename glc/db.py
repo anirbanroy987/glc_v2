@@ -96,6 +96,30 @@ def log_call(
     session=None,
     retries=0,
 ) -> None:
+    # L10 (invariants 5, 8): the ledger drives budgets, so validate the numbers
+    # a caller/provider can influence (non-negative, bounded) and cap the free-text
+    # attribution labels. Full per-principal attribution (so agent/session can't be
+    # spoofed across tenants) needs per-principal tokens — tracked for S13.
+    def _cnt(v, cap=10_000_000):
+        try:
+            return max(0, min(int(v), cap))
+        except (TypeError, ValueError):
+            return 0
+
+    def _label(v, cap=128):
+        return v[:cap] if isinstance(v, str) else None
+
+    input_tokens = _cnt(input_tokens)
+    output_tokens = _cnt(output_tokens)
+    cache_create_tokens = _cnt(cache_create_tokens)
+    cache_read_tokens = _cnt(cache_read_tokens)
+    tool_calls = _cnt(tool_calls, cap=100_000)
+    retries = _cnt(retries, cap=1000)
+    latency_ms = _cnt(latency_ms)
+    prompt_chars = _cnt(prompt_chars)
+    response_chars = _cnt(response_chars)
+    agent = _label(agent)
+    session = _label(session)
     with conn() as c:
         c.execute(
             """INSERT INTO calls (ts, provider, model, input_tokens, output_tokens,
