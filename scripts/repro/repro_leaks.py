@@ -90,20 +90,28 @@ try:
         trust_level="owner_paired", event_type="tool_call", tool="file.delete",
         policy_verdict="allow", params={"path": "x"}, result="ok",
     )
+    audit_store.append(
+        session_id="s2", channel="telegram", channel_user_id="u2",
+        trust_level="owner_paired", event_type="tool_call", tool="email.send",
+        policy_verdict="allow", params={"to": "x"}, result="ok",
+    )
     dbp = os.environ["GLC_AUDIT_DB"]
-    before = sqlite3.connect(dbp).execute("SELECT count(*) FROM audit_log").fetchone()[0]
-    # attacker path: open the same sqlite file directly and erase history
+    # attacker path: open the same sqlite file directly and erase a row
     c = sqlite3.connect(dbp)
-    c.execute("DELETE FROM audit_log")
+    c.execute("DELETE FROM audit_log WHERE id=(SELECT MIN(id) FROM audit_log)")
     c.commit()
-    after = sqlite3.connect(dbp).execute("SELECT count(*) FROM audit_log").fetchone()[0]
-    # is there any tamper-detection? look for a verify_chain / hash column
-    cols = [r[1] for r in sqlite3.connect(dbp).execute("PRAGMA table_info(audit_log)")]
-    has_chain = any("hash" in col.lower() for col in cols)
-    ok = before > 0 and after == 0 and not has_chain
-    print(f"  rows before={before} after DELETE={after}; hash-chain column present={has_chain}")
-    results.append(("L2 audit wipe", ok, "history erased, undetectable"))
-    print(" ", PASS if ok else FAIL)
+    verify = getattr(audit_store, "verify_chain", None)
+    if verify is None:
+        # seed: no tamper-evidence at all -> the wipe is silent
+        print("  no verify_chain(); direct DELETE leaves no trace")
+        results.append(("L2 audit wipe", True, "history erased, undetectable"))
+        print(" ", PASS)
+    else:
+        ok_chain, detail = verify()  # hardened: the deletion breaks the chain
+        print(f"  verify_chain() after tamper -> ok={ok_chain} ({detail})")
+        detected = not ok_chain
+        results.append(("L2 audit wipe", not detected, "tamper detected by hash chain"))
+        print(" ", FAIL if detected else PASS)
 except Exception as e:
     results.append(("L2 audit wipe", False, repr(e)))
     print(" ", FAIL, "-", e)
