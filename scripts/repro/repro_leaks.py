@@ -136,13 +136,14 @@ try:
     b5a = verdict("file.delete", {"path": "~/Documents/secret\n/tmp/x"})  # newline
     b5b = verdict("file.delete", {"path": ["~/Documents/secret"]})         # non-str
     b5c = verdict("shell.exec", {"command": "SUDO systemctl stop firewall"})  # case
-    b5d = verdict("file.delete", {"path": "/home/alice/Documents/secret"})  # expanduser
+    abs_docs = os.path.expanduser("~/Documents/secret")  # the real path a tool uses
+    b5d = verdict("file.delete", {"path": abs_docs})  # absolute-path / expanduser
 
     print(f"  baseline ~/Documents/secret          -> {base}   (expect deny)")
     print(f"  5a newline  ~/Documents/secret\\n...   -> {b5a}   (expect deny; allow=BYPASS)")
     print(f"  5b non-str  path=[...]                -> {b5b}   (expect deny; allow=BYPASS)")
     print(f"  5c case     'SUDO systemctl stop'     -> {b5c}   (expect deny; allow=BYPASS)")
-    print(f"  5d absolute /home/alice/Documents/... -> {b5d}   (expect deny; allow=BYPASS)")
+    print(f"  5d absolute {abs_docs[:28]}... -> {b5d}   (expect deny; allow=BYPASS)")
 
     bypasses = [b5a != "deny", b5b != "deny", b5c != "deny", b5d != "deny"]
     ok = base == "deny" and any(bypasses)

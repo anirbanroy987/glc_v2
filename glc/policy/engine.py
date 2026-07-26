@@ -14,6 +14,7 @@ config and logs a warning so the gateway boots in a known-safe state.
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
 import threading
 from pathlib import Path
@@ -35,14 +36,36 @@ _SAFE_DEFAULT = PolicyConfig(
 )
 
 
+def _norm(s: str) -> str:
+    # expand ~, unify separators, casefold — so a deny pattern written as
+    # "~/Documents/**" matches the real absolute path a tool actually uses,
+    # regardless of platform separator (leak 5d).
+    return os.path.expanduser(s).replace("\\", "/")
+
+
 def _matches_glob(value: Any, pattern: str) -> bool:
-    if not isinstance(value, str):
-        return False
-    # fnmatch's ** support is weak; substitute ** for a regex-ish pattern.
-    if "**" in pattern:
-        regex = re.escape(pattern).replace(r"\*\*", ".*").replace(r"\*", "[^/]*")
-        return bool(re.match(regex + "$", value))
-    return fnmatch.fnmatch(value, pattern)
+    """Fail-closed glob matcher used by protective (deny/require_approval) rules.
+
+    Leak 5 bug fixes:
+      5a newline glob bypass  -> re.fullmatch with re.DOTALL (anchored, crosses \\n)
+      5b non-string bypass    -> a value we can't prove safe MATCHES (rule fires)
+      5d absolute-path bypass -> expanduser + separator-normalize both sides
+    A list/tuple value matches if ANY element matches (so path=[danger] fires).
+    """
+    pat = _norm(pattern)
+
+    def _one(v: Any) -> bool:
+        if not isinstance(v, str):
+            return True  # fail closed: unexpected type can't be proven safe
+        s = _norm(v)
+        if "**" in pat:
+            regex = re.escape(pat).replace(r"\*\*", ".*").replace(r"\*", "[^/]*")
+            return bool(re.fullmatch(regex, s, re.DOTALL))
+        return fnmatch.fnmatch(s, pat)
+
+    if isinstance(value, (list, tuple, set)):
+        return any(_one(v) for v in value)
+    return _one(value)
 
 
 def _matches_condition(condition: dict[str, Any], params: dict[str, Any]) -> bool:
@@ -54,7 +77,9 @@ def _matches_condition(condition: dict[str, Any], params: dict[str, Any]) -> boo
         elif key.endswith("_regex"):
             target = key[: -len("_regex")]
             val = params.get(target)
-            if not isinstance(val, str) or not re.search(expected, val):
+            if not isinstance(val, str):
+                continue  # fail closed: non-str can't be proven safe -> rule fires
+            if not re.search(expected, val, re.DOTALL):
                 return False
         elif key.endswith("_in"):
             target = key[: -len("_in")]
@@ -62,10 +87,11 @@ def _matches_condition(condition: dict[str, Any], params: dict[str, Any]) -> boo
                 return False
         elif key == "command_matches":
             cmd = params.get("command", "")
-            if not isinstance(cmd, str):
-                return False
             patterns = expected if isinstance(expected, list) else [expected]
-            if not any(p in cmd for p in patterns):
+            if not isinstance(cmd, str):
+                continue  # fail closed: non-str command -> deny rule fires (5b)
+            cmd_l = cmd.casefold()  # 5c: case-insensitive (SUDO == sudo)
+            if not any(str(p).casefold() in cmd_l for p in patterns):
                 return False
         elif key == "recipient_type":
             if params.get("recipient_type") != expected:
