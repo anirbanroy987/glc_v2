@@ -290,20 +290,25 @@ async def _resolve_image_urls(messages):
 
     import httpx as _httpx
 
+    from glc.security import ssrf
+
     async def _fetch_to_data_url(url: str) -> str:
         headers = {
             "User-Agent": "Mozilla/5.0 (compatible; GLCv1/0.1; +image-resolver)",
             "Accept": "image/*,*/*;q=0.8",
         }
-        async with _httpx.AsyncClient(timeout=30, follow_redirects=True, headers=headers) as c:
-            try:
-                r = await c.get(url)
-                r.raise_for_status()
-            except _httpx.HTTPError as e:
-                raise HTTPException(400, f"failed to fetch image url {url!r}: {e}")
-            mt = (r.headers.get("content-type") or "image/png").split(";")[0].strip()
-            b64 = base64.b64encode(r.content).decode()
-            return f"data:{mt};base64,{b64}"
+        # C1 / leak 6 (invariant 8): SSRF-guarded fetch — validated host, no
+        # auto-redirects (re-validated per hop), size-capped. A generic 400 is
+        # returned so the endpoint is not an internal-port oracle (see C4).
+        try:
+            r = await ssrf.fetch_public(url, headers=headers)
+        except ssrf.SSRFError:
+            raise HTTPException(400, "image url rejected")
+        except _httpx.HTTPError:
+            raise HTTPException(400, "could not fetch image url")
+        mt = (r.headers.get("content-type") or "image/png").split(";")[0].strip()
+        b64 = base64.b64encode(r.content).decode()
+        return f"data:{mt};base64,{b64}"
 
     out = []
     for m in messages:
