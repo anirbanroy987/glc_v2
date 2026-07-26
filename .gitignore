@@ -27,6 +27,7 @@ Thumbs.db
 
 # Runtime data — never commit installation state
 .glc/
+.glc_local/
 audit.sqlite
 pairings.sqlite
 gateway.sqlite
