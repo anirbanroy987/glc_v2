@@ -18,7 +18,7 @@ import hmac
 import json
 import os
 
-from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
+from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from glc.audit import append as audit_append
@@ -28,20 +28,22 @@ from glc.config import get_or_create_install_token
 from glc.security.allowlists import allowed
 from glc.security.pairing import get_pairing_store
 from glc.security.rate_limits import get_rate_limiter
+from glc.security.trust_level import classify
 
 router = APIRouter()
 
 
 @router.websocket("/v1/channels/{name}")
-async def channel_ws(websocket: WebSocket, name: str, token: str | None = Query(default=None)):
+async def channel_ws(websocket: WebSocket, name: str):
+    # C3 (invariant 4): the install token is accepted ONLY from the Authorization
+    # header — never from ?token= in the URL, which lands in access/proxy logs.
+    # Constant-time compare so it can't be timing-recovered.
     header_auth = websocket.headers.get("authorization") or websocket.headers.get("Authorization")
-    presented = None
-    if header_auth and header_auth.startswith("Bearer "):
-        presented = header_auth.removeprefix("Bearer ").strip()
-    elif token:
-        presented = token
+    presented = ""
+    if header_auth and header_auth.lower().startswith("bearer "):
+        presented = header_auth[7:].strip()
     expected = get_or_create_install_token()
-    if presented != expected:
+    if not (presented and hmac.compare_digest(presented, expected)):
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
@@ -66,8 +68,29 @@ async def channel_ws(websocket: WebSocket, name: str, token: str | None = Query(
                 await websocket.send_text(json.dumps({"error": f"invalid envelope: {e}"}))
                 continue
 
+            # C2 / leak 9 (invariants 2, 5): the envelope's channel must match the
+            # route this socket is bound to — otherwise a socket opened on one
+            # channel could act/audit as another. Reject and close on mismatch.
+            if env.channel != name:
+                audit_append(
+                    channel=name,
+                    channel_user_id=env.channel_user_id,
+                    trust_level="untrusted",
+                    event_type="channel_mismatch",
+                    result={"route": name, "claimed": env.channel},
+                )
+                await websocket.send_text(
+                    json.dumps({"error": f"channel '{env.channel}' does not match route '{name}'"})
+                )
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                return
+
+            # C2 / leak 9: trust is DERIVED server-side from the pairing store,
+            # never taken from the client-supplied env.trust_level.
+            trust = classify(name, env.channel_user_id)
+
             ok, why = allowed(
-                env.channel,
+                name,
                 env.channel_user_id,
                 owner_ids=owners,
                 is_public_channel=bool(env.metadata.get("is_public_channel", False)),
@@ -75,21 +98,21 @@ async def channel_ws(websocket: WebSocket, name: str, token: str | None = Query(
             )
             if not ok:
                 audit_append(
-                    channel=env.channel,
+                    channel=name,
                     channel_user_id=env.channel_user_id,
-                    trust_level=env.trust_level,
+                    trust_level=trust,
                     event_type="allowlist_drop",
                     result={"reason": why},
                 )
                 await websocket.send_text(json.dumps({"error": f"dropped: {why}"}))
                 continue
 
-            ok, why = limiter.check_message(env.channel, env.channel_user_id)
+            ok, why = limiter.check_message(name, env.channel_user_id)
             if not ok:
                 audit_append(
-                    channel=env.channel,
+                    channel=name,
                     channel_user_id=env.channel_user_id,
-                    trust_level=env.trust_level,
+                    trust_level=trust,
                     event_type="rate_limit",
                     result={"reason": why},
                 )
@@ -97,9 +120,9 @@ async def channel_ws(websocket: WebSocket, name: str, token: str | None = Query(
                 continue
 
             audit_append(
-                channel=env.channel,
+                channel=name,
                 channel_user_id=env.channel_user_id,
-                trust_level=env.trust_level,
+                trust_level=trust,
                 event_type="inbound_message",
                 params={"text": env.text, "thread_id": env.thread_id},
             )
@@ -108,7 +131,7 @@ async def channel_ws(websocket: WebSocket, name: str, token: str | None = Query(
             # verify the wire end-to-end. The real agent runtime hooks
             # in here in subsequent sessions.
             reply = ChannelReply(
-                channel=env.channel,
+                channel=name,
                 channel_user_id=env.channel_user_id,
                 text=f"[glc echo] {env.text or ''}",
                 thread_id=env.thread_id,
