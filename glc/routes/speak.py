@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from glc.voice.tts import TTSError, synthesize
 
@@ -13,7 +13,8 @@ router = APIRouter()
 
 
 class SpeakRequest(BaseModel):
-    text: str
+    # C5 (invariant 8): cap synthesised text length.
+    text: str = Field(max_length=5000)
     voice_id: str | None = None
     agent: str | None = None
     prefer: Literal["default", "quality", "streaming", "realtime", "fallback"] = "default"

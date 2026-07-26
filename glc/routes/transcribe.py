@@ -14,7 +14,9 @@ router = APIRouter()
 
 
 class TranscribeRequest(BaseModel):
-    audio_b64: str
+    # C5 (invariant 8): cap input (~10 MiB decoded) so one request can't
+    # exhaust memory / provider budget.
+    audio_b64: str = Field(max_length=14_000_000)
     mime: str = "audio/wav"
     agent: str | None = None
     prefer: Literal["default", "local", "streaming"] = "default"

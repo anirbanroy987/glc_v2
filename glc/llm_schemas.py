@@ -129,8 +129,10 @@ class BatchChatRequest(BaseModel):
     """V8 batch endpoint. The gateway dispatches the inner calls with
     bounded parallelism so providers' rate limits are respected centrally."""
 
-    calls: list[ChatRequest]
-    max_concurrency: int = 4
+    # C5 (invariant 8): cap fan-out so one request can't spawn thousands of
+    # sub-calls, and bound the parallelism the caller can demand.
+    calls: list[ChatRequest] = Field(max_length=32)
+    max_concurrency: int = Field(default=4, ge=1, le=8)
 
 
 class VisionRequest(BaseModel):
