@@ -9,9 +9,16 @@ and the listings endpoints return the expected V9 keys.
 from __future__ import annotations
 
 
+def _registered_paths() -> set[str]:
+    # /openapi.json is disabled by default on the hardened build (A2), so we
+    # build the schema via the app.openapi() method instead of scraping HTTP.
+    import glc.main as m
+
+    return set(m.app.openapi()["paths"].keys())
+
+
 def test_v9_routes_are_registered(app_client):
-    openapi = app_client.get("/openapi.json").json()
-    paths = set(openapi["paths"].keys())
+    paths = _registered_paths()
     for p in [
         "/v1/chat",
         "/v1/chat/batch",
@@ -29,8 +36,7 @@ def test_v9_routes_are_registered(app_client):
 
 
 def test_new_s11_routes_are_registered(app_client):
-    openapi = app_client.get("/openapi.json").json()
-    paths = set(openapi["paths"].keys())
+    paths = _registered_paths()
     for p in [
         "/v1/transcribe",
         "/v1/speak",
@@ -39,7 +45,7 @@ def test_new_s11_routes_are_registered(app_client):
         "/v1/control/pair/confirm",
         "/v1/control/presence",
     ]:
-        assert p in paths
+        assert p in paths, f"missing S11 route {p}"
 
 
 def test_v1_providers_shape_unchanged(app_client):

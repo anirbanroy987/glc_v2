@@ -4,7 +4,12 @@ from __future__ import annotations
 
 
 def test_pair_without_token_is_unauthorized(app_client):
-    r = app_client.post("/v1/control/pair", json={"channel": "telegram", "channel_user_id": "1"})
+    # explicitly override the client's default bearer with none
+    r = app_client.post(
+        "/v1/control/pair",
+        headers={"Authorization": ""},
+        json={"channel": "telegram", "channel_user_id": "1"},
+    )
     assert r.status_code == 401
 
 
@@ -17,8 +22,18 @@ def test_pair_with_bad_token_is_forbidden(app_client):
     assert r.status_code == 403
 
 
-def test_pair_then_confirm_round_trip(app_client, install_token):
-    h = {"Authorization": f"Bearer {install_token}"}
+def test_install_token_cannot_reach_control_plane(app_client, install_token):
+    # leak 4: the adapter install token must NOT authorize the control plane.
+    r = app_client.post(
+        "/v1/control/pair",
+        headers={"Authorization": f"Bearer {install_token}"},
+        json={"channel": "telegram", "channel_user_id": "1"},
+    )
+    assert r.status_code == 403
+
+
+def test_pair_then_confirm_round_trip(app_client, control_token):
+    h = {"Authorization": f"Bearer {control_token}"}
     p = app_client.post(
         "/v1/control/pair",
         headers=h,
@@ -30,14 +45,14 @@ def test_pair_then_confirm_round_trip(app_client, install_token):
     assert c.json()["trust_level"] == "user_paired"
 
 
-def test_pair_confirm_bad_code_is_404(app_client, install_token):
-    h = {"Authorization": f"Bearer {install_token}"}
+def test_pair_confirm_bad_code_is_404(app_client, control_token):
+    h = {"Authorization": f"Bearer {control_token}"}
     r = app_client.post("/v1/control/pair/confirm", headers=h, json={"code": "000000"})
     assert r.status_code == 404
 
 
-def test_presence_returns_uptime_and_pairings(app_client, install_token):
-    h = {"Authorization": f"Bearer {install_token}"}
+def test_presence_returns_uptime_and_pairings(app_client, control_token):
+    h = {"Authorization": f"Bearer {control_token}"}
     p = app_client.post(
         "/v1/control/pair", headers=h, json={"channel": "discord", "channel_user_id": "U1"}
     ).json()
@@ -49,16 +64,16 @@ def test_presence_returns_uptime_and_pairings(app_client, install_token):
     assert any(u["channel"] == "discord" for u in body["paired_users"])
 
 
-def test_kill_requires_loopback(app_client, install_token, monkeypatch):
+def test_kill_requires_loopback(app_client, control_token, monkeypatch):
     # The TestClient client.host is "testclient" — not loopback. We need
     # the default policy to reject that.
-    h = {"Authorization": f"Bearer {install_token}"}
+    h = {"Authorization": f"Bearer {control_token}"}
     r = app_client.post("/v1/control/kill", headers=h)
     assert r.status_code == 403
 
 
-def test_pair_bad_trust_level_400(app_client, install_token):
-    h = {"Authorization": f"Bearer {install_token}"}
+def test_pair_bad_trust_level_400(app_client, control_token):
+    h = {"Authorization": f"Bearer {control_token}"}
     r = app_client.post(
         "/v1/control/pair",
         headers=h,

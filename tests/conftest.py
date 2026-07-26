@@ -18,6 +18,10 @@ def _isolated_glc_state(monkeypatch, tmp_path):
     monkeypatch.setenv("GLC_AUDIT_DB", str(tmp_path / "audit.sqlite"))
     monkeypatch.setenv("GLC_PAIRING_DB", str(tmp_path / "pairings.sqlite"))
     monkeypatch.setenv("GLC_GATEWAY_DB", str(tmp_path / "gateway.sqlite"))
+    # Hardened build: the edge gate needs a configured data-plane token, and the
+    # control plane a separate control token. Set both for the test session.
+    monkeypatch.setenv("GLC_API_TOKEN", "test-api-token")
+    monkeypatch.setenv("GLC_CONTROL_TOKEN", "test-control-token")
 
     # Reset singletons that cache config-dir at first access.
     import glc.config as _cfg
@@ -40,18 +44,28 @@ def _isolated_glc_state(monkeypatch, tmp_path):
 
 @pytest.fixture
 def app_client():
-    """TestClient pointed at a freshly-booted glc.main:app."""
+    """TestClient pointed at a freshly-booted glc.main:app.
+
+    Sends the data-plane bearer token by default so existing V9/voice tests
+    exercise the endpoints behind the edge gate; per-request headers still
+    override it (e.g. an explicit unauthenticated probe)."""
     from fastapi.testclient import TestClient
 
     import glc.main as m
 
-    with TestClient(m.app) as c:
+    with TestClient(m.app, headers={"Authorization": "Bearer test-api-token"}) as c:
         yield c
 
 
 @pytest.fixture
 def install_token(app_client):
-    """Returns the per-installation token created during boot."""
+    """Returns the per-installation token created during boot (adapter WS auth)."""
     from glc.config import install_token_path
 
     return install_token_path().read_text().strip()
+
+
+@pytest.fixture
+def control_token(app_client):
+    """Operator control-plane token (gates /v1/control/*)."""
+    return "test-control-token"
