@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import asyncio as _asyncio
 import json
+import logging
 import os
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -337,6 +339,18 @@ async def _resolve_image_urls(messages):
     return out
 
 
+_log = logging.getLogger("glc.chat")
+
+
+def _upstream_error(status: int, detail: str) -> HTTPException:
+    """C4 (info disclosure): log the verbose upstream detail server-side under a
+    correlation id and hand the client only a generic message + that id. Raw
+    provider errors (URLs, request ids, attempt chains) never reach the caller."""
+    cid = uuid.uuid4().hex[:12]
+    _log.warning("upstream error [%s] status=%s: %s", cid, status, detail)
+    return HTTPException(status, {"error": "upstream provider error", "correlation_id": cid})
+
+
 def _validate_structured(text: str, schema: dict):
     try:
         obj = json.loads(text)
@@ -610,7 +624,7 @@ async def chat(req: ChatRequest, request: Request):
                 tag += f" → backoff {secs:.0f}s ({reason})"
             all_attempts.append({"provider": name, "reason": tag})
             if explicit_override or not getattr(e, "retryable", True):
-                raise HTTPException(502, f"{name} failed: {e}")
+                raise _upstream_error(502, f"{name} failed: {e}")
             candidates = [c for c in candidates if c != name]
             continue
         except HTTPException:
@@ -635,11 +649,11 @@ async def chat(req: ChatRequest, request: Request):
             )
             all_attempts.append({"provider": name, "reason": f"exception: {str(e)[:120]}"})
             if explicit_override:
-                raise HTTPException(502, f"{name} failed: {e}")
+                raise _upstream_error(502, f"{name} failed: {e}")
             candidates = [c for c in candidates if c != name]
             continue
 
-    raise HTTPException(503, f"all providers unavailable. attempts: {all_attempts}. last_error: {last_err}")
+    raise _upstream_error(503, f"all providers unavailable. attempts: {all_attempts}. last_error: {last_err}")
 
 
 @router.post("/v1/chat/batch")
@@ -720,8 +734,8 @@ async def embed(req: EmbedRequest, request: Request):
                 raise HTTPException(429, f"{req.provider} rate-limited: {e}")
             if e.status == 400:
                 raise HTTPException(400, str(e))
-            raise HTTPException(502, f"{req.provider} embed failed: {e}")
-        raise HTTPException(503, str(e))
+            raise _upstream_error(502, f"{req.provider} embed failed: {e}")
+        raise _upstream_error(503, str(e))
 
     db.log_call(
         provider=name,
