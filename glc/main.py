@@ -5,6 +5,7 @@ S11 surfaces (transcribe, speak, channels WS, control) sit alongside.
 
 from __future__ import annotations
 
+import hmac
 import os
 import signal
 import time
@@ -12,8 +13,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse
 
 ROOT = Path(__file__).parent
 load_dotenv(ROOT.parent / ".env")  # repo .env, if present
@@ -73,7 +74,59 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="GLC v1 — Gateway for LLMs and Channels", lifespan=lifespan)
+# Finding A2 (invariant 2): Swagger/OpenAPI leaked the whole surface to anyone.
+# Disable interactive docs unless an operator explicitly opts in.
+_DOCS_ON = os.getenv("GLC_ENABLE_DOCS") == "1"
+app = FastAPI(
+    title="GLC v1 — Gateway for LLMs and Channels",
+    lifespan=lifespan,
+    docs_url="/docs" if _DOCS_ON else None,
+    redoc_url="/redoc" if _DOCS_ON else None,
+    openapi_url="/openapi.json" if _DOCS_ON else None,
+)
+
+# --- Edge authentication (findings A1 & A2; invariants 1, 2, 8) --------------
+# The data plane and the info/telemetry GETs were reachable by any outsider.
+# Require `Authorization: Bearer $GLC_API_TOKEN` on exactly those paths, and
+# FAIL CLOSED (503) when the token is not configured, so the gateway is never
+# exposed without one. /healthz and / stay open; /v1/control/* keeps its own
+# operator-token gate; the channel WS authenticates inside its handler.
+_EDGE_GUARDED: dict[str, set[str]] = {
+    "/v1/chat": {"POST"},
+    "/v1/chat/batch": {"POST"},
+    "/v1/vision": {"POST"},
+    "/v1/embed": {"POST"},
+    "/v1/speak": {"POST"},
+    "/v1/transcribe": {"POST"},
+    "/v1/status": {"GET"},
+    "/v1/providers": {"GET"},
+    "/v1/capabilities": {"GET"},
+    "/v1/cost/by_agent": {"GET"},
+    "/v1/calls": {"GET"},
+    "/v1/embedders": {"GET"},
+    "/v1/routers": {"GET"},
+}
+
+
+@app.middleware("http")
+async def _edge_auth(request: Request, call_next):
+    methods = _EDGE_GUARDED.get(request.url.path)
+    if methods and request.method in methods:
+        expected = os.getenv("GLC_API_TOKEN")
+        if not expected:
+            return JSONResponse(
+                {"detail": "gateway misconfigured: GLC_API_TOKEN unset"}, status_code=503
+            )
+        auth = request.headers.get("authorization", "")
+        presented = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        if not (presented and hmac.compare_digest(presented, expected)):
+            return JSONResponse(
+                {"detail": "missing or invalid bearer token"},
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+    return await call_next(request)
+
 
 app.include_router(chat_route.router)
 app.include_router(transcribe_route.router)
