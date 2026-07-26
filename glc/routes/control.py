@@ -1,12 +1,14 @@
 """Out-of-band control plane: /v1/control/kill, /v1/control/pair,
 /v1/control/pair/confirm, /v1/control/presence.
 
-All endpoints require the installation token (Authorization: Bearer ...).
-The kill endpoint binds 127.0.0.1 only; the host check is enforced here.
+All endpoints require the operator CONTROL token (Authorization: Bearer ...),
+which is separate from the adapter install token (leaks 3, 4, 8). The kill
+endpoint additionally binds 127.0.0.1 only; the host check is enforced here.
 """
 
 from __future__ import annotations
 
+import hmac
 import os
 import signal
 import time
@@ -14,19 +16,21 @@ import time
 from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel
 
-from glc.config import get_or_create_install_token
-from glc.security.pairing import CODE_TTL_SECONDS, get_pairing_store
+from glc.config import get_or_create_control_token
+from glc.security.pairing import CODE_TTL_SECONDS, PairingLocked, get_pairing_store
 
 router = APIRouter()
 
 
 def _require_token(authorization: str | None) -> None:
-    expected = get_or_create_install_token()
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(401, "missing bearer token (Authorization: Bearer <install_token>)")
-    presented = authorization.removeprefix("Bearer ").strip()
-    if presented != expected:
-        raise HTTPException(403, "install token mismatch")
+    # leaks 3/4/8: the control plane uses the OPERATOR control token, distinct
+    # from the adapter install token, with a constant-time compare.
+    expected = get_or_create_control_token()
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(401, "missing bearer token (Authorization: Bearer <control_token>)")
+    presented = authorization[7:].strip()
+    if not hmac.compare_digest(presented, expected):
+        raise HTTPException(403, "control token mismatch")
 
 
 class PairRequest(BaseModel):
@@ -63,7 +67,10 @@ async def pair(req: PairRequest, authorization: str | None = Header(default=None
 @router.post("/v1/control/pair/confirm")
 async def pair_confirm(req: PairConfirmRequest, authorization: str | None = Header(default=None)):
     _require_token(authorization)
-    rec = get_pairing_store().confirm_code(req.code)
+    try:
+        rec = get_pairing_store().confirm_code(req.code)
+    except PairingLocked as e:
+        raise HTTPException(429, str(e)) from e
     if rec is None:
         raise HTTPException(404, "code unknown or expired")
     return {

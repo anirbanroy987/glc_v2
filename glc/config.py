@@ -42,9 +42,37 @@ def install_token_path() -> Path:
 
 
 def get_or_create_install_token() -> str:
-    """Per-installation token used to authenticate WS adapter connections
-    and /v1/control/* requests. Generated once and persisted to disk."""
+    """Per-installation token used to authenticate WS adapter connections.
+    Generated once and persisted to disk. This is the ADAPTER credential; the
+    operator control plane uses a separate control token (see below) so a
+    compromised adapter can't reach /v1/control/* (leaks 3, 4, 8)."""
     p = install_token_path()
+    if p.exists():
+        return p.read_text().strip()
+    import secrets
+
+    tok = secrets.token_urlsafe(32)
+    p.write_text(tok)
+    try:
+        os.chmod(p, 0o600)
+    except OSError:
+        pass
+    return tok
+
+
+def control_token_path() -> Path:
+    return CONFIG_DIR / "control_token"
+
+
+def get_or_create_control_token() -> str:
+    """Operator control-plane token gating /v1/control/* (pair, confirm, kill,
+    presence). Split from the install token (leak 4) so the adapter credential
+    cannot mint owners or kill the process. Prefers $GLC_CONTROL_TOKEN (Modal
+    Secret) over the on-disk file."""
+    env = os.getenv("GLC_CONTROL_TOKEN")
+    if env:
+        return env.strip()
+    p = control_token_path()
     if p.exists():
         return p.read_text().strip()
     import secrets

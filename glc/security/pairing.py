@@ -22,6 +22,16 @@ from pathlib import Path
 DEFAULT_DIR = Path(os.path.expanduser("~/.glc"))
 CODE_TTL_SECONDS = 5 * 60
 
+# C6: cap failed confirm attempts so the 10^6 code space can't be brute-forced
+# within a code's 5-minute life. After MAX failures in the window, confirm is
+# locked out for a cooldown.
+_CONFIRM_MAX_FAILURES = 10
+_CONFIRM_LOCKOUT_SECONDS = 5 * 60
+
+
+class PairingLocked(Exception):
+    """Raised when confirm attempts are temporarily locked out (C6)."""
+
 
 def _resolve_path() -> str:
     return os.getenv("GLC_PAIRING_DB", str(DEFAULT_DIR / "pairings.sqlite"))
@@ -51,7 +61,17 @@ class PairingRecord:
 class PairingStore:
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._confirm_failures: list[float] = []  # C6: recent failed-confirm timestamps
         self._init_schema()
+
+    def _check_confirm_lockout(self) -> None:
+        now = time.time()
+        self._confirm_failures = [t for t in self._confirm_failures if now - t < _CONFIRM_LOCKOUT_SECONDS]
+        if len(self._confirm_failures) >= _CONFIRM_MAX_FAILURES:
+            raise PairingLocked(
+                f"too many failed pairing attempts; locked out for "
+                f"{_CONFIRM_LOCKOUT_SECONDS}s"
+            )
 
     def _init_schema(self) -> None:
         with _conn() as c:
@@ -96,37 +116,46 @@ class PairingStore:
         return code, expires_at
 
     def confirm_code(self, code: str) -> PairingRecord | None:
-        with _conn() as c:
-            row = c.execute(
-                "SELECT * FROM pending_codes WHERE code=?",
-                (code,),
-            ).fetchone()
-            if row is None:
-                return None
-            if row["expires_at"] < time.time():
-                c.execute("DELETE FROM pending_codes WHERE code=?", (code,))
-                return None
-            paired_at = time.time()
-            c.execute(
-                """INSERT OR REPLACE INTO pairings
-                   (channel, channel_user_id, user_handle, trust_level, paired_at)
-                   VALUES (?,?,?,?,?)""",
-                (
-                    row["channel"],
-                    row["channel_user_id"],
-                    row["user_handle"],
-                    row["requested_trust_level"],
-                    paired_at,
-                ),
-            )
-            c.execute("DELETE FROM pending_codes WHERE code=?", (code,))
-            return PairingRecord(
-                channel=row["channel"],
-                channel_user_id=row["channel_user_id"],
-                user_handle=row["user_handle"] or "",
-                trust_level=row["requested_trust_level"],
-                paired_at=paired_at,
-            )
+        # C6: serialize + rate-limit confirm attempts. Raises PairingLocked once
+        # too many recent guesses have failed, so the code space can't be walked.
+        with self._lock:
+            self._check_confirm_lockout()
+            with _conn() as c:
+                row = c.execute(
+                    "SELECT * FROM pending_codes WHERE code=?",
+                    (code,),
+                ).fetchone()
+                if row is None or row["expires_at"] < time.time():
+                    if row is not None:
+                        c.execute("DELETE FROM pending_codes WHERE code=?", (code,))
+                    self._confirm_failures.append(time.time())  # count the miss
+                    return None
+                paired_at = time.time()
+                return self._consume(c, row, paired_at)
+
+    def _consume(self, c, row, paired_at: float) -> PairingRecord:
+        # atomic within confirm_code's transaction: write the pairing and
+        # delete the one-time code so it can't be replayed.
+        c.execute(
+            """INSERT OR REPLACE INTO pairings
+               (channel, channel_user_id, user_handle, trust_level, paired_at)
+               VALUES (?,?,?,?,?)""",
+            (
+                row["channel"],
+                row["channel_user_id"],
+                row["user_handle"],
+                row["requested_trust_level"],
+                paired_at,
+            ),
+        )
+        c.execute("DELETE FROM pending_codes WHERE code=?", (row["code"],))
+        return PairingRecord(
+            channel=row["channel"],
+            channel_user_id=row["channel_user_id"],
+            user_handle=row["user_handle"] or "",
+            trust_level=row["requested_trust_level"],
+            paired_at=paired_at,
+        )
 
     def lookup(self, channel: str, channel_user_id: str) -> PairingRecord | None:
         with _conn() as c:
